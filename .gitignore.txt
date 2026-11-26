@@ -1,0 +1,24 @@
+# Python & virtual environments
+__pycache__/
+*.pyc
+.venv/
+venv/
+env/
+
+# Jupyter Notebook checkpoints
+.ipynb_checkpoints/
+
+# Generated artifacts (keep repo lightweight & reproducible)
+data/processed/*.parquet
+data/processed/*.joblib
+data/processed/*.csv
+
+# LaTeX build clutter
+report/*.aux
+report/*.log
+report/*.out
+report/*.toc
+
+# OS / IDE files
+.DS_Store
+.vscode/
