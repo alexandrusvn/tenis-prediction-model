@@ -68,7 +68,7 @@ def symmetrize_matches(df_features: pd.DataFrame, seed: int = 42) ->pd.DataFrame
     out["Court"] = df_features.get("Court", "Outdoor")
     out["Surface"] = df_features.get("Surface", "Hard")
     out["Round"] = df_features.get("Round", "Unknown")
-    out["Best of"] = df_features["Best of"].fillna(3) if "Best of" in df_features.columns else 3
+    out["Best_of"] = df_features["Best of"].fillna(3) if "Best of" in df_features.columns else 3
 
     # assigning Player_A and PLayer_B
     out["Player_A"] = np.where(swap_mask, df_features["Winner"], df_features["Loser"])
