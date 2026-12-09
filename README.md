@@ -13,7 +13,7 @@ Predicting professional tennis outcomes is a high-variance, non-stationary class
 
 This project designs a modular Python pipeline and evaluates two tree-based ensemble paradigms—**Bagging** (`RandomForestClassifier`) and **Gradient Boosting** (`LGBMClassifier`)—against static ATP rankings and a vig-free **Bet365** market benchmark, without ever feeding betting odds into the models.
 
-Full methodology, mathematical formulations, and empirical results are documented in the accompanying 5-page technical report: [`report/main.pdf`](report/report.pdf).
+Full methodology, mathematical formulations, and empirical results are documented in the accompanying 5-page technical report: [`report/report.pdf`](report/report.pdf).
 
 ---
 
