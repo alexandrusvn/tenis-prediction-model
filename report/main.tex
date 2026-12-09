@@ -1,14 +1,321 @@
-\subsection{Data Preprocessing and Leakage Prevention}
-The raw yearly ATP datasets from \texttt{tennis-data.co.uk} ([START\_YEAR]--[END\_YEAR], comprising [N\_RAW] matches) cannot be fed directly into a classifier due to intra-day ordering ambiguity, incomplete matches, and explicit target leakage in the raw schema. Our modular preprocessing pipeline (\texttt{src/preprocessing.py}) resolves these issues in three stages:
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[margin=2.0cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{caption}
+\usepackage{enumitem}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    urlcolor=blue!60!black,
+    citecolor=blue!60!black
+}
+
+\captionsetup{font=small,labelfont=bf}
+\setlist{nosep, leftmargin=1.4em}
+
+\title{\textbf{Tennis Match Prediction:\\Dynamic Elo Engineering, Bagging vs.\ Gradient Boosting, and Error Analysis}}
+\author{907625 \\
+\small Bachelor's Degree in Data Science\\
+\small Universit\`a Ca' Foscari Venezia}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Predicting professional men's tennis match outcomes is a challenging classification task because player performance changes over 
+time and match results are often unpredictable. Moreover, improper data preprocessing and random cross-validation can lead to data leakage.
+
+In this study, we develop a machine learning pipeline that prevents temporal data leakage using ATP match records from 2022 to 2026 
+($13{,}283$ raw matches). We process matches in chronological order using a \emph{Read-Before-Write} approach to create features based on 
+overall and surface-specific Elo ratings, recent win rates over different time windows, player fatigue, periods of inactivity, and head-to-head 
+results. We also balance the target classes (50/50) and use the 2022 season to initialize historical player statistics.
+
+We train and optimize two machine learning models, \texttt{RandomForestClassifier} (bagging) and \texttt{LGBMClassifier} 
+(gradient boosting), using expanding-window \texttt{TimeSeriesSplit} cross-validation on data from 2023 to 2025 ($7{,}740$ matches), with 
+Binary Log-Loss as the optimization metric.
+
+Both models outperform the ATP Ranking baseline ($64.37\%$ accuracy) on the independent 2026 test set ($2{,}515$ matches). LightGBM achieves 
+the highest accuracy of $65.92\%$ ($0.6191$ Log-Loss and $0.7142$ ROC-AUC), while Random Forest achieves a lower Log-Loss of $0.6176$ 
+($65.53\%$ accuracy and $0.7142$ ROC-AUC). Both models approach the performance of the Bet365 benchmark ($68.37\%$ accuracy and 
+$0.5938$ Log-Loss) without using betting odds as input features.
+
+Permutation importance identifies our custom \texttt{Diff\_Elo} feature as the most important predictor for both models. Finally, error analysis 
+shows that $85.7\%$ of incorrect high-confidence predictions are unexpected match outcomes that bookmakers also failed to predict. An additional 
+$4.0\%$ are associated with long periods of player inactivity, limited historical data for players moving from Challenger to ATP tournaments, 
+and an anomaly in the original betting odds data.
+\end{abstract}
+
+\section{Problem Formulation and Data Preprocessing}
+
+We treat tennis match prediction as a binary classification problem. For each match, the model estimates the probability $\hat{p}_i$ that
+Player A wins. The target is $y_i=1$ if Player A wins and $y_i=0$ otherwise. We use Binary Log-Loss to evaluate the predicted probabilities,
+because it penalizes incorrect predictions made with high confidence:
+
+\begin{equation}
+L(y,\hat{p})=-\frac{1}{N}\sum_{i=1}^{N}
+\left[y_i\ln(\hat{p}_i)+(1-y_i)\ln(1-\hat{p}_i)\right].
+\end{equation}
+
+The dataset contains $13{,}283$ ATP matches from tennis-data.co.uk, covering January 3, 2022 to November 22, 2026. Before training the
+models, we prepare the data in three steps:
 
 \begin{enumerate}
-    \item \textbf{Chronological Ingestion (\texttt{load\_raw\_datasets}):} All yearly spreadsheets are concatenated in ascending chronological order, dates are parsed with invalid entries coerced and dropped alongside rows missing player identities, and matches are sorted strictly by \texttt{(Date, OrigRow)}. Retaining the original spreadsheet row index (\texttt{OrigRow}) as a secondary sort key preserves the true intra-day sequence of tournament rounds played on the same calendar date, preventing subtle temporal leakage during sequential feature updates.
+    \item Chronological ordering. We combine the five yearly datasets and sort the matches by date and original row index. The original
+    row order is used for matches played on the same day to help preserve their sequence and avoid using future results.
 
-    \item \textbf{Match Filtering and Sanitization (\texttt{clean\_matches}):} To model on-court competitive skill rather than unpredictable physical withdrawals, we retain only matches labeled \texttt{Comment == "Completed"}, removing [N\_RETIRED] retirements and [N\_WALKOVER] walkovers (leaving [N\_CLEAN] valid matches). Leading and trailing whitespace is stripped from player strings so identical athletes are never split into separate entities during state tracking. Numeric fields (\texttt{WRank}, \texttt{LRank}, \texttt{WPts}, \texttt{LPts}, and odds) are explicitly coerced so unranked markers (e.g., \texttt{"NR"}) become missing values; rather than discarding matches involving wildcards or qualifiers, missing ranks are imputed with a conservative penalty rank of $1500$ and $0$ ATP points.
+    \item Data cleaning. We remove $481$ incomplete matches: $385$ retirements, $92$ walkovers, and $4$ awarded matches. This leaves
+    $12{,}802$ completed matches. Player names are cleaned to avoid duplicate histories caused by whitespace. Unranked players
+    are assigned rank $1500$ and $0$ ATP points. Betting odds are missing for $54$ matches.
 
-    \item \textbf{Symmetrization and Target Framing (\texttt{symmetrize\_matches}):} Because raw rows always place the victor in \texttt{Winner} and the defeated player in \texttt{Loser}, training directly on raw columns causes trivial target leakage. Once pre-match historical features are attached, each match undergoes a reproducible coin flip ($\text{seed}=42$, $p=0.5$): in 50\% of matches $(\text{Winner}, \text{Loser}) \mapsto (\text{Player}_A, \text{Player}_B)$ with binary label $y=1$, while in the remaining 50\% the roles are reversed with $y=0$. All paired player attributes are remapped identically, forcing an exact 50/50 class prior that anchors the Majority Class Baseline at $50.0\%$. To assist axis-aligned tree splits, we construct pairwise differentials ($\Delta X = X_A - X_B$) and a logarithmic rank compression term,
-    \[
-        \text{LogRankRatio} = \ln(1 + \text{Rank}_B) - \ln(1 + \text{Rank}_A),
-    \]
-    which captures the steeper skill gradient among top-ranked players compared to lower-ranked tiers. Finally, vig-free Bet365 implied probabilities are computed via normalization, $p_A^{\text{B365}} = \frac{1/O_A}{1/O_A + 1/O_B}$, strictly as an external market benchmark and excluded from the model input features.
+    \item Target definition. In the original dataset, the winner is always listed first. To prevent the model from learning this order,
+    we randomly assign the players to positions A and B with probability $0.5$, using random seed $42$. All corresponding player features
+    are swapped together. The resulting target distribution is nearly balanced: $50.06\%$ for class 0 and $49.94\%$ for class 1.
 \end{enumerate}
+
+For paired numerical features, we calculate the difference between Player A and Player B:
+
+\begin{equation}
+\Delta X=X_A-X_B.
+\end{equation}
+
+We also use a logarithmic rank ratio to account for the fact that a ranking difference near the top of the ATP ranking may be more
+important than the same difference between lower-ranked players:
+
+\begin{equation}
+\mathrm{LogRankRatio}=\ln(1+\mathrm{Rank}_B)
+-\ln(1+\mathrm{Rank}_A).
+\end{equation}
+
+A positive value indicates that Player A has a better ATP rank.
+
+Bet365 odds are used only as an external benchmark. Given decimal odds $O_A$ and $O_B$, the implied probability for Player A, adjusted for the
+bookmaker margin, is:
+
+\begin{equation}
+p_A^{\mathrm{B365}}=
+\frac{1/O_A}{1/O_A+1/O_B}.
+\end{equation}
+
+Betting odds are not included among the input features.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{figures/eda_feature_distributions.png}
+    \caption{Pre-match kernel density estimates of \texttt{Diff\_Elo}, \texttt{Diff\_SurfElo}, and \texttt{LogRankRatio} conditioned on target class across the 2023--2026 modeling dataset ($N = 10{,}255$).}
+    \label{fig:distributions}
+\end{figure}
+
+\section{Feature Engineering}
+
+ATP rankings do not always reflect recent player performance or the strength of opponents. We therefore create $18$ historical features,
+$9$ for each player, by processing the matches once in chronological order, with complexity $O(N)$.
+
+To avoid data leakage, we calculate the features of both players before updating their statistics with the result of the current match. This
+is the Read-Before-Write approach.
+
+\subsection{Global and Surface-Specific Elo}
+
+Each new player starts with an Elo rating of $R_0=1500$. Before the match, the expected probability of victory for the player who eventually
+wins is calculated from the two pre-match ratings:
+
+\begin{equation}
+E_w=\frac{1}{1+10^{(R_l-R_w)/400}},
+\end{equation}
+
+where $R_w$ and $R_l$ are the ratings of the eventual winner and loser. After the result is known, their ratings are updated as follows:
+
+\begin{equation}
+\begin{aligned}
+R'_w &= R_w+K m_{\mathrm{series}}(1-E_w),\\
+R'_l &= R_l-K m_{\mathrm{series}}(1-E_w).
+\end{aligned}
+\end{equation}
+
+We use $K=32$ for global Elo and $K_{\mathrm{surf}}=28$ for surface-specific Elo. For Grand Slam matches, we use a multiplier
+$m_{\mathrm{series}}=1.2$.
+
+\subsection{Recent Form, Experience, and Rest}
+
+In addition to Elo ratings, we calculate the following historical features for each player:
+
+\begin{itemize}
+    \item Overall win rate over the previous $10$ and $25$ matches.
+    \item Surface-specific win rate over the previous $20$ matches.
+    \item Total number of previous matches played.
+    \item Days since the last match, capped at $60$ days.
+    \item Number of matches played in the previous $7$ days.
+    \item Number of previous wins against the current opponent.
+\end{itemize}
+
+For a player without previous match results, the initial win rate is $0.5$.
+
+Since all players start with the same Elo rating, the $2022$ season ($2{,}547$ matches) is used only to initialize player statistics.
+After this period, the dataset contains $10{,}255$ matches: $2{,}616$ in 2023, $2{,}634$ in 2024, $2{,}490$ in 2025, and $2{,}515$ in 2026.
+The feature distributions in Figure~\ref{fig:distributions} show that the two target classes are partly separated by the rating and ranking differences, but there
+is still considerable overlap.
+
+\section{Models, Validation, and Results}
+
+We split the dataset chronologically. The training and validation set contains $7{,}740$ matches from 2023 to 2025, while the test set contains
+$2{,}515$ matches from 2026. Both models use $21$ numerical features and $3$ categorical features: surface, tournament series, and court type.
+
+\subsection{Random Forest and LightGBM}
+
+We compare two tree-based ensemble models. Random Forest uses bagging: it trains several decision trees on bootstrap samples with randomly
+selected features and averages their predictions. LightGBM uses gradient boosting: it trains trees sequentially to improve the predictions of the
+previous trees.
+
+Numerical scaling and categorical encoding are included in the model pipeline so that preprocessing is fitted only on the training data of
+each validation fold.
+
+We optimize the hyperparameters using randomized search and five-fold expanding-window time series cross-validation. Each validation fold
+contains matches played after its training fold. Binary Log-Loss is used as the optimization metric.
+
+The best Random Forest configuration uses $200$ trees, a maximum depth of $8$, a minimum of $40$ samples per leaf, and the square root of the
+number of features at each split. Its cross-validation Log-Loss is $0.6224$, obtained from $20$ candidate configurations.
+
+The best LightGBM configuration uses $350$ trees, learning rate $0.01$, maximum depth $3$, at most $15$ leaves, at least $120$ samples per leaf,
+a feature sampling fraction of $0.6$, and a row sampling fraction of $1.0$. Its L1 and L2 regularization values are $0$ and $10$,
+respectively. Its cross-validation Log-Loss is $0.6239$, obtained from $30$ candidate configurations.
+
+\subsection{Test Set Results}
+
+Table~\ref{tab:results} compares the two models with the majority class baseline, the ATP ranking baseline, and Bet365 implied probabilities.
+
+\begin{table}[htbp]
+\centering
+\caption{Model performance on the 2026 test set.}
+\label{tab:results}
+\begin{tabular}{lccc}
+\toprule
+Model & Accuracy & Log-Loss & ROC-AUC \\
+\midrule
+Majority class & $0.4950$ & $0.6932$ & $0.5000$ \\
+ATP ranking & $0.6437$ & -- & -- \\
+Random Forest & $0.6553$ & $0.6176$ & $0.7142$ \\
+LightGBM & $0.6592$ & $0.6191$ & $0.7142$ \\
+Bet365 & $0.6837$ & $0.5938$ & $0.7451$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Both models outperform the ATP ranking baseline. LightGBM achieves the highest accuracy among the trained models ($65.92\%$), while Random
+Forest achieves a slightly lower Log-Loss ($0.6176$). Both models have the same reported ROC-AUC of $0.7142$.
+
+Their test Log-Loss values are slightly lower than their cross-validation values. This is encouraging, although it does not prove that the models
+are free from overfitting.
+
+LightGBM assigns probabilities up to approximately $88.7\%$, while Random Forest sometimes assigns probabilities between $91\%$ and $95\%$
+in matches with a clear favorite. This difference may help explain why Random Forest obtains a lower Log-Loss.
+
+Bet365 remains the best-performing benchmark. LightGBM is $2.45$ percentage points below Bet365 in accuracy. One possible reason is that
+bookmakers have access to additional information, such as recent injuries and player condition, which is not included in our dataset.
+
+\section{Feature Importance and Error Analysis}
+
+\subsection{Permutation Feature Importance}
+
+We use permutation importance to understand which features contribute most to the predictions. Each feature is randomly shuffled $15$ times
+on the 2026 test set, and we measure the average increase in Log-Loss. A larger increase indicates that the model relies more on that feature.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{figures/feature_importance_comparison.png}
+    \caption{Out-of-sample permutation importance (mean Log-Loss increase $\pm 1\sigma$ across 15 repeats) on the 2026 test set for Random Forest (left) and LightGBM (right).}
+    \label{fig:importance}
+\end{figure}
+
+The results in Figure~\ref{fig:importance} show that the global Elo difference is the most important feature for both models. The same four features appear among
+the top four: global Elo difference, surface Elo difference, ATP points difference, and logarithmic rank ratio.
+
+The logarithmic rank ratio is approximately $5$--$6$ times more important than the raw ranking difference in both models. The Elo difference has
+an importance of $0.0059\pm0.0019$ in Random Forest and $0.0151\pm0.0030$ in LightGBM. This may partly reflect differences in
+how the two models select features and use correlated information.
+
+The difference in rest days is also useful, ranking fifth in LightGBM and seventh in Random Forest. This suggests that player activity adds
+information beyond the rating and ranking features.
+
+\subsection{Analysis of the Best and Worst Predictions}
+
+For each test match, we calculate the probability that LightGBM assigned to the actual winner:
+
+\begin{equation}
+p_{\mathrm{true}}=
+\begin{cases}
+\hat{p}, & y=1,\\
+1-\hat{p}, & y=0.
+\end{cases}
+\end{equation}
+
+We compare the $5\%$ of matches with the highest values of $p_{\mathrm{true}}$ and the $5\%$ with the lowest values. Each group
+contains $126$ matches. Table~\ref{tab:errors} and Figure~\ref{fig:errors} summarize the comparison.
+
+\begin{table}[htbp]
+\centering
+\caption{Comparison of LightGBM predictions on the 2026 test set.}
+\label{tab:errors}
+\small
+\begin{tabular}{lrrr}
+\toprule
+Feature & Best $5\%$ & Worst $5\%$ & All matches \\
+\midrule
+Absolute Elo difference & $433.57$ & $247.82$ & $134.21$ \\
+Absolute log rank ratio & $2.70$ & $1.78$ & $1.10$ \\
+Best-of format & $3.71$ & $3.44$ & $3.38$ \\
+Favorite rest (days) & $8.04$ & $8.87$ & $9.47$ \\
+Grand Slam & $35.7\%$ & $22.2\%$ & $19.3\%$ \\
+ATP 250 & $1.6\%$ & $16.7\%$ & $31.1\%$ \\
+Bet365 winner probability & $0.88$ & $0.27$ & $0.59$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{figures/error_analysis_distributions.png}
+    \caption{Feature distributions across Most Correct, Most Wrong, and All 2026 matches: absolute Elo gap (left), favorite days rest (center), and underdog prior ATP matches (right).}
+    \label{fig:errors}
+\end{figure}
+
+The best predictions usually involve players with large Elo differences. Grand Slam matches account for $35.7\%$ of the best predictions, compared
+with $19.3\%$ of all test matches. ATP 250 matches appear more often in the worst group than in the best group ($16.7\%$ versus $1.6\%$), but
+less often than in the complete test set ($31.1\%$).
+
+Among the $126$ worst predictions, $108$ matches ($85.7\%$) are outcomes where Bet365 also assigned the actual winner a probability below $35\%$.
+These results were therefore considered unlikely by both our model and the betting market.
+
+In $5$ matches ($4.0\%$), Bet365 assigned the winner a probability of at least $45\%$. Looking at these cases reveals three possible limitations:
+
+\begin{itemize}
+    \item Player inactivity. Elo ratings do not decrease during long
+    periods without matches, which may cause the model to overestimate
+    players returning from injuries or breaks.
+    \item Limited match history. Players arriving from Challenger
+    tournaments may have few recorded ATP matches, so their ratings
+    may not reflect their actual level.
+    \item Data quality. One match contains unusual Bet365 odds, which
+    may be caused by swapped winner and loser odds in the original data.
+\end{itemize}
+
+The other $13$ matches ($10.3\%$) are not classified into either of the two groups above.
+
+\section{Conclusion and Future Work}
+
+In this project, we developed a machine learning pipeline for ATP match prediction using historical data and chronological feature engineering.
+Both Random Forest and LightGBM outperform the ATP ranking baseline on the 2026 test set without using betting odds as inputs.
+
+LightGBM achieves the highest accuracy ($65.92\%$), while Random Forest achieves the lowest Log-Loss ($0.6176$) among the trained models. The
+feature importance analysis shows that the Elo rating difference is the most useful feature for both models. The error analysis also shows that
+many of the worst predictions involve results that bookmakers considered unlikely.
+
+Future work could improve the models by using a rating system that accounts for uncertainty after long periods of inactivity, such as
+Glicko-2, including Challenger Tour matches to obtain more complete player histories, and combining or calibrating the predicted
+probabilities of Random Forest and LightGBM.
+
+\end{document}
